@@ -2263,7 +2263,7 @@ static ggml_openvino_op_support ggml_backend_openvino_device_supports_op_impl(gg
     static std::unordered_set<ggml_type> supported_types{
         GGML_TYPE_F32,  GGML_TYPE_F16,  GGML_TYPE_BF16, GGML_TYPE_I64,  GGML_TYPE_I32,  GGML_TYPE_Q4_0,
         GGML_TYPE_Q4_1, GGML_TYPE_Q4_K, GGML_TYPE_Q5_0, GGML_TYPE_Q5_1, GGML_TYPE_Q5_K, GGML_TYPE_Q8_0, GGML_TYPE_Q6_K,
-        GGML_TYPE_MXFP4};
+        GGML_TYPE_MXFP4, GGML_TYPE_Q3_K};
 
     // derive supported op sets from the op_table map, keys in
     // the map use the full macro name (e.g. "GGML_OP_ADD"), while
@@ -2347,6 +2347,10 @@ static ggml_openvino_op_support ggml_backend_openvino_device_supports_op_impl(gg
         }
         if (supported_types.find(src->type) == supported_types.end()) {
             return {false, "src[" + std::to_string(i) + "] type " + std::string(ggml_type_name(src->type)) + " is not supported"};
+        }
+        // Q3_K has no native extraction; only the NPU requantizes it (to int4, see ggml_openvino_get_requant_type).
+        if (src->type == GGML_TYPE_Q3_K && !ggml_openvino_is_npu()) {
+            return {false, "src[" + std::to_string(i) + "] type q3_K is only supported on NPU"};
         }
         if (!has_strides_on_element_grid(src) && !is_row_span_view(src) &&
             !(i == 1 && GgmlOvDecoder::is_gdn_snapshot_writeback(op)) &&
