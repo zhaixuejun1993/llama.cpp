@@ -189,6 +189,12 @@ export GGML_OPENVINO_DEVICE=NPU
 export GGML_OPENVINO_NPU_CONFIG="NPU_COMPILER_TYPE=PLUGIN,COMPILATION_NUM_THREADS=1,LOG_LEVEL=LOG_INFO"
 ```
 
+Graphs without a KV cache (vision and audio encoders) compile on the NPU without NPUW and without the model cache. `GGML_OPENVINO_NPU_ENCODER_CONFIG` takes the same `KEY=VALUE,...` form and applies to those graphs only, after the NPUW keys are removed:
+
+```bash
+export GGML_OPENVINO_NPU_ENCODER_CONFIG="NPU_COMPILER_TYPE=PLUGIN"
+```
+
 List the properties of the installed NPU plugin:
 
 ```cpp

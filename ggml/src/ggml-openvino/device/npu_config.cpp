@@ -86,6 +86,17 @@ ov::AnyMap ggml_openvino_npu_without_npuw(const ov::AnyMap & config) {
         }
         out.insert(kv);
     }
+    // Graphs without a KV cache (vision / audio encoders): GGML_OPENVINO_NPU_ENCODER_CONFIG ("K=V,...") adds to or
+    // overrides the config above, e.g. NPUW folding of the repeated encoder layers
+    static const ov::AnyMap encoder_overrides = [] {
+        ov::AnyMap m;
+        ggml_openvino_apply_config_overrides(m, ggml_openvino_getenv_str("GGML_OPENVINO_NPU_ENCODER_CONFIG"),
+                                             "NPU_ENCODER");
+        return m;
+    }();
+    for (const auto & kv : encoder_overrides) {
+        out[kv.first] = kv.second;
+    }
     return out;
 }
 

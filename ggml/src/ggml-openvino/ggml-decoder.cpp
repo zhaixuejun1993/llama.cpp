@@ -307,6 +307,17 @@ static std::string get_tensor_graph_input_ov_name(const GgmlOvDecoder * decoder,
                                                   const ggml_tensor * tensor,
                                                   const ggml_tensor * op) {
     if (GgmlOvDecoder::is_inp_pos(tensor, op)) {
+        // A 2D RoPE (vision encoders: gemma-4 pos_x / pos_y) rotates with several position inputs. Shared, the
+        // name would feed one of them to every ROPE: keep their own names then
+        if (strcmp(tensor->name, "inp_pos") == 0) {
+            return "inp_pos";
+        }
+        for (int i = 0; i < cgraph->n_nodes; i++) {
+            const ggml_tensor * node = cgraph->nodes[i];
+            if (node->op == GGML_OP_ROPE && node->src[1] != tensor && node->src[1]->op == GGML_OP_NONE) {
+                return tensor->name;
+            }
+        }
         return "inp_pos";
     }
     if (GgmlOvDecoder::is_inp_emb(tensor, op)) {
@@ -1492,7 +1503,13 @@ ov::PartialShape GgmlOvDecoder::get_graph_input_shape(const ggml_tensor * op,
     ov::PartialShape input_shape;
     bool kv_layout_4d = false;
 
-    if (is_inp_tok(input, op) || is_inp_pos(input, op)) {
+    if (m_is_static && is_inp_tok_broadcast(input, op)) {
+        input_shape = ov::PartialShape{1, 1, 1, 1};
+
+    } else if (m_is_static && is_inp_embd_rows(input, op)) {
+        input_shape = ov::PartialShape{1, 1, m_is_prefill ? m_prefill_chunk_size : 1, input->ne[0]};
+
+    } else if (is_inp_tok(input, op) || is_inp_pos(input, op)) {
         // tokens or positions
         int len = m_is_static ? (m_is_prefill ? m_prefill_chunk_size : 1) : -1;
         if (m_is_static && is_inp_pos(input, op)) {
@@ -1676,7 +1693,7 @@ bool GgmlOvDecoder::is_host_gather_rows(const ggml_tensor * node) {
     return table->buffer->usage == GGML_BACKEND_BUFFER_USAGE_WEIGHTS && raw_rows &&
            ggml_get_type_traits(table->type)->to_float != nullptr &&
            ggml_nbytes(table) >= min_table_bytes && ids->type == GGML_TYPE_I32 && ids->op == GGML_OP_NONE &&
-           ggml_nelements(ids) == ids->ne[0] && node->ne[1] == ids->ne[0];
+           ggml_nelements(ids) == ids->ne[0] && node->ne[1] == ids->ne[0] && !is_inp_tok_broadcast(ids, node);
 }
 
 void GgmlOvDecoder::add_extra_inputs() {
@@ -2004,6 +2021,11 @@ void GgmlOvDecoder::compute_model_outputs() {
         auto * cur_node = m_cgraph->nodes[node_n];
         // if the node op is NONE means this node is not used at all, we can skip it directly without adding to model outputs.
         if (cur_node->op == GGML_OP_NONE || cur_node->op == GGML_OP_VIEW || cur_node->op == GGML_OP_RESHAPE) {
+            continue;
+        }
+        // The naive path writes every node back. A PERMUTE / TRANSPOSE is a strided view of its source, which is
+        // written itself: a contiguous copy into the view would scramble the source buffer
+        if (m_naive && (cur_node->op == GGML_OP_PERMUTE || cur_node->op == GGML_OP_TRANSPOSE)) {
             continue;
         }
         const bool runtime_recurrent_write = !m_naive && is_recurrent_cache(cur_node->view_src) &&

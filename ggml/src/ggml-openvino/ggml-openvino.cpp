@@ -1542,11 +1542,17 @@ static bool is_supported_flash_attn_pattern(const ggml_tensor * op) {
     //   PERMUTE -> RESHAPE -> base (view_src==nullptr)  (whisper Q)
     //   VIEW -> base (view_src==nullptr)                (whisper K/V from kv_pad)
     //   PERMUTE -> VIEW -> RESHAPE -> base              (Q of a layer without RoPE, e.g. SmolLM3)
+    //   PERMUTE -> computed tensor, without a mask      (encoder self-attention, e.g. gemma-4 vision Q)
     for (int i = 0; i < 3; i++) {
         const ggml_tensor * src = op->src[i];
         if (src->op == GGML_OP_PERMUTE) {
             if (src->src[0] == nullptr) {
                 return false;
+            }
+            if (op->src[3] == nullptr && src->src[0]->view_src == nullptr &&
+                src->src[0]->op != GGML_OP_NONE && src->src[0]->op != GGML_OP_VIEW &&
+                src->src[0]->op != GGML_OP_RESHAPE) {
+                continue;
             }
             // MLA: Q = PERMUTE -> CONCAT(q_nope_absorbed, q_pe); V = PERMUTE -> VIEW -> VIEW -> K cache
             // (V is the first kv_lora_rank values of each K cache row)
@@ -1584,7 +1590,8 @@ static bool is_supported_flash_attn_pattern(const ggml_tensor * op) {
 }
 
 static bool is_gemma3n_flash_attn_pattern(const ggml_tensor * op) {
-    if (!is_supported_flash_attn_pattern(op)) {
+    // the gemma3n text model always attends with a mask; mask-less attention is an encoder's
+    if (op->src[3] == nullptr || !is_supported_flash_attn_pattern(op)) {
         return false;
     }
 

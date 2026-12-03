@@ -389,7 +389,9 @@ OutputVector translate_flash_attn_ext(const NodeContext & context) {
         res = std::make_shared<ov::op::v1::Transpose>(
             sdpa, ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3}));
     } else {
-        auto sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(q, k, v, scale_node, causal);
+        // SDPA has no (q, k, v, scale) form: a 4th input is the mask, so pass a zero mask to give the scale
+        auto zero_mask = ov::op::v0::Constant::create(ov::element::f16, ov::Shape{}, std::vector<float>{0.0f});
+        auto sdpa = std::make_shared<ov::op::v13::ScaledDotProductAttention>(q, k, v, zero_mask, scale_node, causal);
         res = std::make_shared<ov::op::v1::Transpose>(
             sdpa, ov::op::v0::Constant::create(ov::element::i64, {4}, {0, 2, 1, 3}));
     }

@@ -556,6 +556,19 @@ public:
         return op->op == GGML_OP_MUL && tensor == op->src[1] && strcmp(tensor->name, "inp_scale_rows") == 0;
     }
 
+    // raw embd batch rows [n_embd, n_tokens] scaled per row (inp_embd * inp_scale_rows, e.g. gemma image embeddings)
+    static bool is_inp_embd_rows(const ggml_tensor * tensor, const ggml_tensor * op) {
+        return op->op == GGML_OP_MUL && tensor == op->src[0] && op->src[1] != nullptr &&
+               is_inp_scale_rows(op->src[1], op) && tensor->op == GGML_OP_NONE &&
+               (tensor->flags & GGML_TENSOR_FLAG_INPUT) && tensor->type == GGML_TYPE_F32;
+    }
+
+    // gemma4 embd batch: a single token id (token0) gathered once and broadcast over all tokens; fixed length 1
+    static bool is_inp_tok_broadcast(const ggml_tensor * tensor, const ggml_tensor * op) {
+        return is_inp_tok(tensor, op) && ggml_nelements(tensor) == 1 && op->ne[1] == 1 &&
+               strstr(op->name, "multimodal") != nullptr;
+    }
+
     static bool is_rope_freqs_weight(const ggml_tensor * tensor, const ggml_tensor * op) {
         return op->op == GGML_OP_ROPE && tensor == op->src[2];
     }
