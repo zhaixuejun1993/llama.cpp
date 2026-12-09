@@ -976,13 +976,15 @@ ov::Tensor get_ov_input_tensor_static_prefill(const std::shared_ptr<GgmlOvDecode
     if (GgmlOvDecoder::is_inp_pos(ggml_tensor, op) && GgmlOvDecoder::get_inp_pos_n_planes(op) > 1) {
         // IMROPE: inp_pos stacks n_planes (t/h/w/e) position planes, each of length
         // input_len; pad every plane independently so they stay aligned to chunk_size.
+        // The plane length comes from the tensor: a graph without attention cache (a vision encoder) has no input_len.
         const int n_planes = GgmlOvDecoder::get_inp_pos_n_planes(op);
+        const size_t plane_len = ggml_tensor->ne[0] / n_planes;
         const size_t element_size = ggml_type_size(ggml_tensor->type);
         ov::Shape input_shape = {1, 1, 1, (size_t) n_planes * chunk_size};
         ov::Tensor input_tensor(GgmlOvDecoder::get_ov_type(ggml_tensor), input_shape);
         for (int p = 0; p < n_planes; p++) {
             const char * src =
-                (const char *) ggml_tensor->data + (p * input_len + chunk_index * chunk_size) * element_size;
+                (const char *) ggml_tensor->data + (p * plane_len + chunk_index * chunk_size) * element_size;
             char * dst = (char *) input_tensor.data() + p * chunk_size * element_size;
             std::memcpy(dst, src, chunk_valid_size * element_size);
             if (chunk_pad_size > 0) {

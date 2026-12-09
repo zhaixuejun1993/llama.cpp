@@ -1506,7 +1506,7 @@ ov::PartialShape GgmlOvDecoder::get_graph_input_shape(const ggml_tensor * op,
     if (m_is_static && is_inp_tok_broadcast(input, op)) {
         input_shape = ov::PartialShape{1, 1, 1, 1};
 
-    } else if (m_is_static && is_inp_embd_rows(input, op)) {
+    } else if (m_is_static && (is_inp_embd_rows(input, op) || is_inp_embd_rows(input, get_tensor_used_op(input)))) {
         input_shape = ov::PartialShape{1, 1, m_is_prefill ? m_prefill_chunk_size : 1, input->ne[0]};
 
     } else if (is_inp_tok(input, op) || is_inp_pos(input, op)) {

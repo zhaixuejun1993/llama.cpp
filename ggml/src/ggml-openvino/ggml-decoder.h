@@ -556,11 +556,17 @@ public:
         return op->op == GGML_OP_MUL && tensor == op->src[1] && strcmp(tensor->name, "inp_scale_rows") == 0;
     }
 
-    // raw embd batch rows [n_embd, n_tokens] scaled per row (inp_embd * inp_scale_rows, e.g. gemma image embeddings)
+    // raw embd batch rows [n_embd_inp, n_tokens]: scaled per row (inp_embd * inp_scale_rows, e.g. gemma image
+    // embeddings), or viewed (qwen3-vl: the main embedding plus the deepstack slices of a wider inp_embd)
     static bool is_inp_embd_rows(const ggml_tensor * tensor, const ggml_tensor * op) {
-        return op->op == GGML_OP_MUL && tensor == op->src[0] && op->src[1] != nullptr &&
-               is_inp_scale_rows(op->src[1], op) && tensor->op == GGML_OP_NONE &&
-               (tensor->flags & GGML_TENSOR_FLAG_INPUT) && tensor->type == GGML_TYPE_F32;
+        if (tensor == nullptr || op == nullptr || tensor != op->src[0] || tensor->op != GGML_OP_NONE ||
+            !(tensor->flags & GGML_TENSOR_FLAG_INPUT) || tensor->type != GGML_TYPE_F32) {
+            return false;
+        }
+        if (op->op == GGML_OP_MUL) {
+            return op->src[1] != nullptr && is_inp_scale_rows(op->src[1], op);
+        }
+        return op->op == GGML_OP_VIEW && strcmp(tensor->name, "inp_embd") == 0;
     }
 
     // gemma4 embd batch: a single token id (token0) gathered once and broadcast over all tokens; fixed length 1
