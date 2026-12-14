@@ -76,6 +76,27 @@ static int kv_storage_rows(const ggml_cgraph * cgraph) {
     return static_cast<int>(rows);
 }
 
+// Highest KV cache row the graph writes (its K SET_ROWS indices), or -1. Not the token position: with M-RoPE
+// (qwen-vl) an image advances the KV rows by its token count but the position only by its grid size.
+static int64_t kv_max_write_row(const ggml_cgraph * cgraph) {
+    for (int i = 0; i < cgraph->n_nodes; i++) {
+        const auto * node = cgraph->nodes[i];
+        const auto * idxs = node->src[1];
+        if (node->op != GGML_OP_SET_ROWS || node->view_src == nullptr ||
+            strncmp(node->view_src->name, "cache_k_l", 9) != 0 || idxs == nullptr || idxs->data == nullptr ||
+            !ggml_is_contiguous(idxs) || (idxs->type != GGML_TYPE_I64 && idxs->type != GGML_TYPE_I32)) {
+            continue;
+        }
+        int64_t row = -1;
+        for (int64_t j = 0; j < ggml_nelements(idxs); j++) {
+            row = std::max(row, idxs->type == GGML_TYPE_I64 ? static_cast<const int64_t *>(idxs->data)[j] :
+                                                              static_cast<const int32_t *>(idxs->data)[j]);
+        }
+        return row;
+    }
+    return -1;
+}
+
 std::optional<ov::Tensor> try_make_kv_sliced_tensor(const std::shared_ptr<GgmlOvDecoder> & ggml_decoder,
                                                     const std::string & name,
                                                     const ggml_tensor * ggml_tensor) {
@@ -2685,7 +2706,8 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
     const bool prefill_window_aligned = decode_bucket > 0 && !ggml_openvino_npu_kv_head_major_enabled();
     if (decode_bucket > 0 && m_params.ctx_per_seq > 0) {
         const int last_pos = static_cast<const int32_t *>(inp_pos->data)[std::max<int64_t>(input_tokens, 1) - 1];
-        const int needed = last_pos + (is_prefill ? 2 : 1);
+        const int64_t last_row = kv_max_write_row(cgraph);
+        const int needed = static_cast<int>(std::max<int64_t>(last_pos, last_row)) + (is_prefill ? 2 : 1);
         decode_window = decode_bucket;
         while (decode_window < needed && decode_window < m_params.ctx_per_seq) {
             decode_window *= 2;
