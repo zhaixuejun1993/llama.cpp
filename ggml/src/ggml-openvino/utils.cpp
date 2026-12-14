@@ -2737,6 +2737,20 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
             *entry = decoder_runtime_ctx(entry->mutex);
         }
     }
+    std::array<int64_t, 2 * GGML_MAX_DIMS> no_kv_shape{};
+    if (no_kv_cache && cgraph->n_nodes > 0) {
+        std::copy(cgraph->nodes[0]->ne, cgraph->nodes[0]->ne + GGML_MAX_DIMS, no_kv_shape.begin());
+        std::copy(cgraph->nodes[cgraph->n_nodes - 1]->ne, cgraph->nodes[cgraph->n_nodes - 1]->ne + GGML_MAX_DIMS,
+                  no_kv_shape.begin() + GGML_MAX_DIMS);
+    }
+    if (no_kv_cache && (entry->ptr || !entry->variants.empty()) && entry->no_kv_shape != no_kv_shape) {
+        // The same graph with other shapes (e.g. a vision encoder on an image of another size): the graph key
+        // ignores shapes, and the compiled model is static.
+        *entry = decoder_runtime_ctx(entry->mutex);
+    }
+    if (no_kv_cache) {
+        entry->no_kv_shape = no_kv_shape;
+    }
 
     // NPU: weightless blobs plus one shared weights file. Needs NPUW, which cacheless graphs compile without, so
     // those are not cached on the NPU.

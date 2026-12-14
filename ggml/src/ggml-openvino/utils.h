@@ -3,6 +3,7 @@
 #include "ggml-openvino-extra.h"
 #include "model-cache.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -132,6 +133,9 @@ struct decoder_runtime_ctx {
     // The prefill models only write the KV cache; logits come from one decode step (GGML_OPENVINO_KV_ONLY_PREFILL).
     bool kv_only_prefill = false;
     bool decode_unfold = false;
+    // Graphs without KV cache run all their tokens in one inference: the shapes of the first and last node their model
+    // was compiled for.
+    std::array<int64_t, 2 * GGML_MAX_DIMS> no_kv_shape{};
     uint64_t cache_base_extra = 0;
     // With a model cache, every window of a phase is exported (or imported) on the first call of that phase.
     bool prefill_prepared = false;
