@@ -1,0 +1,596 @@
+diff --git a/ggml/src/ggml-openvino/device/npu_quant_policy.cpp b/ggml/src/ggml-openvino/device/npu_quant_policy.cpp
+index da1bca9e62b925023123f735af42647b327e1094..7ffe4dc3afe7a9a95fd987bec51fddccef16ddab 100644
+--- a/ggml/src/ggml-openvino/device/npu_quant_policy.cpp
++++ b/ggml/src/ggml-openvino/device/npu_quant_policy.cpp
+@@ -5,6 +5,7 @@
+ 
+ #include <mutex>
+ #include <string>
++#include <string_view>
+ 
+ ExtraQuantType ggml_openvino_get_npu_requant_type() {
+     const std::string policy = ggml_openvino_getenv_str("GGML_OPENVINO_NPU_REQUANT_POLICY", "group-128");
+@@ -17,6 +18,36 @@ ExtraQuantType ggml_openvino_get_npu_requant_type() {
+     GGML_ABORT("Unknown GGML_OPENVINO_NPU_REQUANT_POLICY: %s", policy.c_str());
+ }
+ 
++std::optional<ExtraQuantType> ggml_openvino_npu_requant_experiment_type(const ggml_tensor * tensor) {
++    static const std::string_view mode = ggml_openvino_getenv_str("GGML_OPENVINO_NPU_REQUANT_EXPERIMENT", "");
++    if (mode.empty()) {
++        return std::nullopt;
++    }
++    std::string_view source;
++    switch (tensor->type) {
++        case GGML_TYPE_Q3_K: source = "q3_k"; break;
++        case GGML_TYPE_Q4_K: source = "q4_k"; break;
++        case GGML_TYPE_Q6_K: source = "q6_k"; break;
++        case GGML_TYPE_Q4_1: source = "q4_1"; break;
++        case GGML_TYPE_Q8_0: source = "q8_0"; break;
++        default: return std::nullopt;
++    }
++    if (mode == "all_f32" || mode == source) {
++        return ExtraQuantType::F32;
++    }
++    if (mode == "all_f16" || (mode.size() == source.size() + 4 && mode.substr(0, source.size()) == source &&
++                              mode.substr(source.size()) == "_f16")) {
++        return ExtraQuantType::F16;
++    }
++    if (mode == "all_int8" || (mode.size() == source.size() + 5 && mode.substr(0, source.size()) == source &&
++                               mode.substr(source.size()) == "_int8")) {
++        GGML_ASSERT(tensor->ne[0] % ggml_blck_size(GGML_TYPE_Q8_0) == 0);
++        return ExtraQuantType::Q8_0_32;
++    }
++    GGML_ASSERT(tensor->ne[0] % ggml_blck_size(GGML_TYPE_Q4_0) == 0);
++    return ExtraQuantType::Q4_0;
++}
++
+ std::optional<ExtraQuantType> ggml_openvino_npu_token_embd_requant_type(const ggml_tensor * tensor) {
+     // A Q6_K embedding table is stored as q8_0_c by default on the NPU. The int4 layouts only pay off for a tied
+     // embedding, where the table is also the lm_head weight and GET_ROWS gathers the packed rows
+@@ -53,6 +84,25 @@ std::optional<ExtraQuantType> ggml_openvino_npu_token_embd_requant_type(const gg
+ }
+ 
+ std::optional<ExtraQuantType> ggml_openvino_npu_weight_requant_type(const ggml_tensor * tensor) {
++    // Q3_K has no native NPU layout. GGML_OPENVINO_NPU_Q3K_REQUANT picks a wider target (accuracy experiments).
++    if (tensor->type == GGML_TYPE_Q3_K) {
++        const char * q3 = ggml_openvino_getenv_str("GGML_OPENVINO_NPU_Q3K_REQUANT");
++        if (q3 != nullptr) {
++            const std::string s = q3;
++            if (s == "f16") {
++                return ExtraQuantType::F16;
++            }
++            if (s == "q8_0_c") {
++                return ExtraQuantType::Q8_0_C;
++            }
++            if (s == "q8_0_32") {
++                return tensor->ne[0] % 32 == 0 ? ExtraQuantType::Q8_0_32 : ExtraQuantType::Q8_0_C;
++            }
++            if (s != "default") {
++                GGML_ABORT("Unknown GGML_OPENVINO_NPU_Q3K_REQUANT: %s", q3);
++            }
++        }
++    }
+     const ExtraQuantType type = ggml_openvino_get_npu_requant_type();
+     // a group must fit within a row
+     if (type == ExtraQuantType::Q4_0_128 && tensor->ne[0] % 128 != 0) {
+diff --git a/ggml/src/ggml-openvino/device/npu_quant_policy.h b/ggml/src/ggml-openvino/device/npu_quant_policy.h
+index 01fc399867f8a4a0bdde4c0f0ffca8a1ca63be99..6f76417b6e0c0249b9de9311e93c7022b2fcc22b 100644
+--- a/ggml/src/ggml-openvino/device/npu_quant_policy.h
++++ b/ggml/src/ggml-openvino/device/npu_quant_policy.h
+@@ -12,6 +12,9 @@ struct ggml_tensor;
+ // Layout selected by GGML_OPENVINO_NPU_REQUANT_POLICY (group-128 | channel-wise).
+ ExtraQuantType ggml_openvino_get_npu_requant_type();
+ 
++// Per-source override for the Q4_0/F32 accuracy experiment.
++std::optional<ExtraQuantType> ggml_openvino_npu_requant_experiment_type(const ggml_tensor * tensor);
++
+ // token_embd.weight on NPU. nullopt: no NPU-specific rule, use the common default.
+ std::optional<ExtraQuantType> ggml_openvino_npu_token_embd_requant_type(const ggml_tensor * tensor);
+ 
+diff --git a/ggml/src/ggml-openvino/ggml-decoder.cpp b/ggml/src/ggml-openvino/ggml-decoder.cpp
+index 559d7b96e6c03ac90e9999bf004f64d39c336026..8e4e27adc336ae8dc868d51f9f8522a01b2f6866 100644
+--- a/ggml/src/ggml-openvino/ggml-decoder.cpp
++++ b/ggml/src/ggml-openvino/ggml-decoder.cpp
+@@ -1,5 +1,6 @@
+ #include "ggml-decoder.h"
+ 
++#include "device/npu_quant_policy.h"
+ #include "ggml-impl.h"
+ #include "ggml-openvino-extra.h"
+ #include "ggml-openvino.h"
+@@ -1679,6 +1680,10 @@ bool GgmlOvDecoder::is_host_gather_rows(const ggml_tensor * node) {
+     if (!ggml_openvino_npu_host_gather_enabled() || node == nullptr || node->op != GGML_OP_GET_ROWS) {
+         return false;
+     }
++    // The raw host Gather would bypass the experimental conversion of embedding weights.
++    if (ggml_openvino_getenv_str("GGML_OPENVINO_NPU_REQUANT_EXPERIMENT")) {
++        return false;
++    }
+     const ggml_tensor * table = node->src[0];
+     const ggml_tensor * ids = node->src[1];
+     // The table must hold raw ggml rows in host memory. OpenVINO buffers store weights in the extracted layout, except
+@@ -1696,12 +1701,52 @@ bool GgmlOvDecoder::is_host_gather_rows(const ggml_tensor * node) {
+            ggml_nelements(ids) == ids->ne[0] && node->ne[1] == ids->ne[0] && !is_inp_tok_broadcast(ids, node);
+ }
+ 
++static ov::element::Type paged_embedding_type(const ggml_tensor * node) {
++    static const bool page_f32 = ggml_openvino_getenv_int("GGML_OPENVINO_NPU_EXPERIMENT_PAGE_F32_EMBEDDING") != 0;
++    static const bool page_f16 = ggml_openvino_getenv_int("GGML_OPENVINO_NPU_EXPERIMENT_PAGE_F16_EMBEDDING") != 0;
++    if (!ggml_openvino_is_npu() || (!page_f32 && !page_f16) ||
++        node->op != GGML_OP_GET_ROWS || !node->src[0] || !node->src[1]) {
++        return ov::element::dynamic;
++    }
++    const auto * table = node->src[0];
++    const auto * ids = node->src[1];
++    // This table is used only for lookup; in particular, do not page the tied LM head.
++    if (std::strcmp(table->name, "per_layer_token_embd.weight") != 0) {
++        return ov::element::dynamic;
++    }
++    const auto target = ggml_openvino_npu_requant_experiment_type(table);
++    const bool f32 = page_f32 && target == ExtraQuantType::F32;
++    const bool f16 = page_f16 && target == ExtraQuantType::F16;
++    if (!f32 && !f16) {
++        return ov::element::dynamic;
++    }
++    OPENVINO_ASSERT(!ggml_openvino_npu_weightless_cache_enabled(), "Paged embedding experiment does not support disk caching");
++    OPENVINO_ASSERT(table->buffer && ggml_backend_buffer_is_host(table->buffer) &&
++                    !ggml_backend_buffer_is_openvino(table->buffer) && !table->view_src &&
++                    table->ne[2] == 1 && table->ne[3] == 1 && ggml_get_type_traits(table->type)->to_float &&
++                    ids->type == GGML_TYPE_I32 && ids->op == GGML_OP_NONE && ggml_nelements(ids) == ids->ne[0] &&
++                    node->type == GGML_TYPE_F32 && node->ne[1] == ids->ne[0],
++                    "Paged embeddings require raw host-mapped weights and a flat i32 index input");
++    return f16 ? ov::element::f16 : ov::element::f32;
++}
++
+ void GgmlOvDecoder::add_extra_inputs() {
+     m_model_extra_inputs.clear();
+     m_host_gather_rows.clear();
++    m_paged_embeddings.clear();
+     if (m_is_static) {
+         for (const auto & info : m_node_info_list) {
+-            if (is_host_gather_rows(info.node)) {
++            const auto type = paged_embedding_type(info.node);
++            if (type != ov::element::dynamic) {
++                const auto n = static_cast<size_t>(get_static_n_tokens());
++                const std::string pages = std::string(type == ov::element::f16 ? paged_f16_embedding_prefix :
++                                                                                 paged_embedding_prefix) + info.node_name;
++                const std::string ids = std::string(paged_embedding_ids_prefix) + info.node_name;
++                m_paged_embeddings[pages] = m_paged_embeddings[ids] = info.node;
++                m_model_extra_inputs[pages] = {type,
++                    ov::Shape{n * paged_embedding_rows, static_cast<size_t>(info.node->ne[0])}, 0, true, {}, -1};
++                m_model_extra_inputs[ids] = {ov::element::i32, ov::Shape{1, n}, 0, true, {}, -1};
++            } else if (is_host_gather_rows(info.node)) {
+                 const std::string name = std::string(host_rows_prefix) + info.node_name;
+                 m_host_gather_rows[name] = info.node;
+                 m_model_extra_inputs[name] = {ov::element::f32,
+@@ -2209,7 +2254,8 @@ static bool is_mul_mat_id_expert_weight(const ggml_tensor * node, int src_index)
+     return node->op == GGML_OP_MUL_MAT_ID && src_index == 0;
+ }
+ 
+-std::map<std::string, std::shared_ptr<ov::Node>> GgmlOvDecoder::create_weight_nodes(ggml_cgraph * cgraph, bool naive) {
++std::map<std::string, std::shared_ptr<ov::Node>> GgmlOvDecoder::create_weight_nodes(ggml_cgraph * cgraph, bool naive,
++                                                                                 bool is_static) {
+     std::map<std::string, std::shared_ptr<ov::Node>> model_weights;
+     auto * nodes = cgraph->nodes;
+     auto n_nodes = cgraph->n_nodes;
+@@ -2221,7 +2267,15 @@ std::map<std::string, std::shared_ptr<ov::Node>> GgmlOvDecoder::create_weight_no
+                 continue;
+             }
+ 
+-            // A table whose rows are gathered on the host needs no OV weight for that use.
++            // Both host-gathered and paged embeddings supply data through runtime inputs.
++            if (i == 0 && is_static) {
++                const auto type = paged_embedding_type(node);
++                if (type != ov::element::dynamic) {
++                    GGML_LOG_INFO("ggml-openvino: requant experiment %s -> %s (paged NPU Gather): %s\n",
++                                  ggml_type_name(src->type), type == ov::element::f16 ? "F16" : "F32", src->name);
++                    continue;
++                }
++            }
+             if (i == 0 && is_host_gather_rows(node)) {
+                 continue;
+             }
+diff --git a/ggml/src/ggml-openvino/ggml-decoder.h b/ggml/src/ggml-openvino/ggml-decoder.h
+index abbd7b78bb81e097ef615f39c1ed243c7bcd0443..2b9287380fcb7f93e602315bd61d6f77bda35dad 100644
+--- a/ggml/src/ggml-openvino/ggml-decoder.h
++++ b/ggml/src/ggml-openvino/ggml-decoder.h
+@@ -322,6 +322,15 @@ public:
+         return it == m_host_gather_rows.end() ? nullptr : it->second;
+     }
+ 
++    static constexpr size_t paged_embedding_rows = 4;
++    static constexpr const char * paged_embedding_prefix = "ggml_f32_pages_";
++    static constexpr const char * paged_f16_embedding_prefix = "ggml_f16_pages_";
++    static constexpr const char * paged_embedding_ids_prefix = "ggml_f32_page_ids_";
++    const ggml_tensor * get_paged_embedding(const std::string & input_name) const {
++        const auto it = m_paged_embeddings.find(input_name);
++        return it == m_paged_embeddings.end() ? nullptr : it->second;
++    }
++
+     const std::map<std::string, ggml_tensor *> & get_model_outputs() const { return m_model_outputs; }
+ 
+     virtual int get_ctx_size() const { return m_model_params.ctx; }
+@@ -375,7 +384,8 @@ public:
+     static std::shared_ptr<ov::Node> create_weight_node(ggml_tensor * tensor, bool naive = false);
+ 
+     static std::map<std::string, std::shared_ptr<ov::Node>> create_weight_nodes(ggml_cgraph * cgraph,
+-                                                                                bool naive = false);
++                                                                                bool naive = false,
++                                                                                bool is_static = false);
+ 
+     // Collect just the set of weight-tensor names referenced by the graph, without
+     // building (or requantizing) any OV weight nodes. Used by topology checks like
+@@ -787,6 +797,7 @@ private:
+     std::set<std::string> m_built_output_names;
+     bool m_kv_only_outputs = false;
+     std::map<std::string, const ggml_tensor *> m_host_gather_rows;
++    std::map<std::string, const ggml_tensor *> m_paged_embeddings;
+     std::vector<NodeInfo> m_node_info_list;
+     std::map<ggml_tensor *, int> m_node_dynamic_dims;
+     std::set<const ggml_tensor *> m_kvcache_4d;
+diff --git a/ggml/src/ggml-openvino/ggml-openvino-extra.cpp b/ggml/src/ggml-openvino/ggml-openvino-extra.cpp
+index 6019b78c27e2b04d1f7aef848da2f5fec9deb5c1..5a8af2609b8ad2e5dbef2ec880862cc726a35f35 100644
+--- a/ggml/src/ggml-openvino/ggml-openvino-extra.cpp
++++ b/ggml/src/ggml-openvino/ggml-openvino-extra.cpp
+@@ -146,6 +146,10 @@ constexpr env_var env_vars[] = {
+     {"GGML_OPENVINO_NPUW_DUMP_IO", env_type::STR},
+     // One of a fixed set of values
+     {"GGML_OPENVINO_NPU_REQUANT_POLICY", env_type::ENUM, "group-128|channel-wise"},
++    {"GGML_OPENVINO_NPU_Q3K_REQUANT", env_type::ENUM, "default|f16|q8_0_c|q8_0_32"},
++    {"GGML_OPENVINO_NPU_REQUANT_EXPERIMENT", env_type::ENUM,
++        "all_q4_0|all_f32|q3_k|q4_k|q6_k|q4_1|q8_0|all_f16|q3_k_f16|q4_k_f16|q6_k_f16|q4_1_f16|q8_0_f16|"
++        "all_int8|q3_k_int8|q4_k_int8|q6_k_int8|q4_1_int8|q8_0_int8"},
+     {"GGML_OPENVINO_NPU_TOKEN_EMBD_QUANT", env_type::ENUM, "f16|q8_0_c|q4_0_128|q4_0_c"},
+     {"GGML_OPENVINO_REQUANT_KQUANT", env_type::ENUM, "q4_sym128|q4_sym128_all|q4_asym64|q4_asym64_all|native"},
+     // Numbers
+@@ -200,6 +204,8 @@ constexpr env_var env_vars[] = {
+     {"GGML_OPENVINO_SELF_CONTAINED_MMAP", env_type::BOOL},
+     {"GGML_OPENVINO_KV_ONLY_PREFILL", env_type::BOOL},
+     {"GGML_OPENVINO_NPU_HOST_GATHER", env_type::BOOL},
++    {"GGML_OPENVINO_NPU_EXPERIMENT_PAGE_F32_EMBEDDING", env_type::BOOL},
++    {"GGML_OPENVINO_NPU_EXPERIMENT_PAGE_F16_EMBEDDING", env_type::BOOL},
+     // Build the precise (but O(n_nodes)) graph cache key. Needed by op tests.
+     {"GGML_OPENVINO_FULL_GRAPH_KEY", env_type::BOOL},
+ };
+@@ -979,6 +985,12 @@ std::optional<ExtraQuantType> ggml_openvino_get_requant_type(const ggml_tensor *
+     if (no_requant) {
+         return std::nullopt;
+     }
++    if (ggml_openvino_is_npu()) {
++        // The experiment must also cover embeddings and a separate or tied output head.
++        if (auto target = ggml_openvino_npu_requant_experiment_type(tensor)) {
++            return target;
++        }
++    }
+     if (strncmp(tensor->name, "token_embd.weight", 17) == 0) {
+         if (ggml_openvino_is_npu()) {
+             if (auto npu_type = ggml_openvino_npu_token_embd_requant_type(tensor)) {
+@@ -1143,9 +1155,9 @@ ggml_openvino_extracted_layout ggml_openvino_get_extracted_layout(const ggml_ten
+         layout.is_requant = true;
+         layout.requant_type = requant_type;
+ 
+-        // Special case: requant to F16 - just store F16 weights, no scales/zp
+-        if (requant_type.value() == ExtraQuantType::F16) {
+-            layout.weights_size = n_elements * sizeof(uint16_t);  // F16 = 2 bytes
++        // Dense floating-point weights have no scales or zero points.
++        if (*requant_type == ExtraQuantType::F16 || *requant_type == ExtraQuantType::F32) {
++            layout.weights_size = n_elements * (*requant_type == ExtraQuantType::F32 ? sizeof(float) : sizeof(uint16_t));
+             layout.total_size = layout.weights_size;
+             layout.weights_offset = 0;
+             // No scales/zp for F16
+@@ -1154,6 +1166,11 @@ ggml_openvino_extracted_layout ggml_openvino_get_extracted_layout(const ggml_ten
+ 
+         // Requant to different quantized format (e.g., Q4_0_128)
+         switch (requant_type.value()) {
++        case ExtraQuantType::Q4_0:
++            layout.is_u4 = true;
++            layout.weights_per_block = ggml_blck_size(GGML_TYPE_Q4_0);
++            layout.is_symmetric = true;
++            break;
+         case ExtraQuantType::Q4_0_128:
+             layout.is_u4 = true;
+             layout.weights_per_block = 128;
+diff --git a/ggml/src/ggml-openvino/ggml-openvino-extra.h b/ggml/src/ggml-openvino/ggml-openvino-extra.h
+index 7c4d1bdb6a67d78586ccd82ce86c40a83b65a196..6f623910c0370385cc8c83168a62ec0146fffcec 100644
+--- a/ggml/src/ggml-openvino/ggml-openvino-extra.h
++++ b/ggml/src/ggml-openvino/ggml-openvino-extra.h
+@@ -18,7 +18,7 @@
+ // Q4_1_64: u4, group 64, *true* asymmetric (per-group scale and zero point). Note that
+ // Q4_0_128/Q4_0_C are symmetric despite taking the unsigned branch of quantize_q4_0 -- that branch
+ // pins zp to 8 with d = max/-8, which is algebraically symmetric.
+-enum class ExtraQuantType { F16, Q4_0_C, Q8_1_C, Q4_0_128, Q4_0_64, Q8_0_C, Q8_0_32, Q4_1_64 };
++enum class ExtraQuantType { F16, Q4_0_C, Q8_1_C, Q4_0_128, Q4_0_64, Q8_0_C, Q8_0_32, Q4_1_64, Q4_0, F32 };
+ 
+ ov::Core & ov_singleton_core();
+ 
+diff --git a/ggml/src/ggml-openvino/ggml-quants.cpp b/ggml/src/ggml-openvino/ggml-quants.cpp
+index 0c0501fec69e1372c24ec311169f6e42bf112ecc..1cc6d9fc402dd0af2dc901bc0eb3a3c42b9cfb79 100644
+--- a/ggml/src/ggml-openvino/ggml-quants.cpp
++++ b/ggml/src/ggml-openvino/ggml-quants.cpp
+@@ -1,5 +1,6 @@
+ #include "ggml-quants.h"
+ 
++#define GGML_COMMON_DECL_CPP
+ #include "ggml-common.h"
+ #include "ggml-impl.h"
+ #include "ggml-openvino-extra.h"
+@@ -1167,7 +1168,16 @@ std::shared_ptr<ov::Node> requantize_to_buffers(const ggml_tensor * tensor,
+     const auto * type_traits = ggml_get_type_traits(tensor->type);
+     const size_t src_row_bytes = ggml_row_size(tensor->type, ne0);
+ 
+-    bool is_u4 = (requant_type == ExtraQuantType::Q4_0_C || requant_type == ExtraQuantType::Q4_0_128 ||
++    if (requant_type == ExtraQuantType::Q8_0_32) {
++        GGML_ASSERT(block_size == QK8_0 && ne0 % QK8_0 == 0);
++        if (tensor->type == GGML_TYPE_Q8_0) {
++            // Same format: preserve the original int8 bytes and f16 scales exactly.
++            return extract_quantized_weights(tensor, data, weights, scales, zp);
++        }
++    }
++
++    bool is_u4 = (requant_type == ExtraQuantType::Q4_0 || requant_type == ExtraQuantType::Q4_0_C ||
++                  requant_type == ExtraQuantType::Q4_0_128 ||
+                   requant_type == ExtraQuantType::Q4_0_64 || requant_type == ExtraQuantType::Q4_1_64);
+ 
+     // Streaming dequant: instead of materializing the full n_elements F32 array (e.g. ~1 GB
+@@ -1205,10 +1215,16 @@ std::shared_ptr<ov::Node> requantize_to_buffers(const ggml_tensor * tensor,
+             quantize_q8_0(weights_f32.data(), weights, scales, zp, n_elements, block_size);
+         }
+     } else {
+-        // Streaming path for Q8_0_C / Q8_1_C / F16 (covers token_embd, output.weight,
+-        // and per-layer Q6_K/Q5_K requant — the large transient cases).
+         const int64_t CHUNK_ROWS = std::min<int64_t>(n_rows, 256);
+         std::vector<float> scratch(CHUNK_ROWS * ne0);
++        std::vector<block_q4_0> q4_0;
++        std::vector<block_q8_0> q8_0;
++        if (requant_type == ExtraQuantType::Q4_0) {
++            GGML_ASSERT(block_size == QK4_0 && ne0 % QK4_0 == 0);
++            q4_0.resize(CHUNK_ROWS * ne0 / QK4_0);
++        } else if (requant_type == ExtraQuantType::Q8_0_32) {
++            q8_0.resize(CHUNK_ROWS * ne0 / QK8_0);
++        }
+         // F16 destination: 2 bytes/element, advanced per chunk by r0*ne0 elements.
+         auto * f16_base = static_cast<uint8_t *>(weights.data());
+         for (int64_t r0 = 0; r0 < n_rows; r0 += CHUNK_ROWS) {
+@@ -1222,7 +1238,29 @@ std::shared_ptr<ov::Node> requantize_to_buffers(const ggml_tensor * tensor,
+                     ->from_float_ref(scratch.data(), f16_base + (r0 * ne0) * sizeof(uint16_t), elems);
+             } else {
+                 const int64_t block_offset = (r0 * ne0) / block_size;
+-                if (is_u4) {
++                if (requant_type == ExtraQuantType::Q4_0) {
++                    ggml_get_type_traits(GGML_TYPE_Q4_0)->from_float_ref(scratch.data(), q4_0.data(), elems);
++                    auto * dst = static_cast<uint8_t *>(weights.data());
++                    auto * dst_scales = scales.data<ov::float16>();
++                    for (int64_t b = 0; b < elems / QK4_0; ++b) {
++                        const auto & block = q4_0[b];
++                        const int64_t index = block_offset + b;
++                        uint8_t * packed = dst + index * (QK4_0 / 2);
++                        unpack_32_4(block.qs, packed);
++                        for (int i = 0; i < QK4_0 / 2; ++i) {
++                            packed[i] ^= 0x88;  // Q4_0 stores q + 8, while OpenVINO i4 stores q.
++                        }
++                        dst_scales[index] = ov::float16::from_bits(block.d);
++                    }
++                } else if (requant_type == ExtraQuantType::Q8_0_32) {
++                    ggml_get_type_traits(GGML_TYPE_Q8_0)->from_float_ref(scratch.data(), q8_0.data(), elems);
++                    auto * dst = weights.data<int8_t>() + block_offset * QK8_0;
++                    auto * dst_scales = scales.data<ov::float16>() + block_offset;
++                    for (int64_t b = 0; b < elems / QK8_0; ++b) {
++                        memcpy(dst + b * QK8_0, q8_0[b].qs, sizeof(q8_0[b].qs));
++                        dst_scales[b] = ov::float16::from_bits(q8_0[b].d);
++                    }
++                } else if (is_u4) {
+                     quantize_q4_0(scratch.data(), weights, scales, zp, elems, block_size, block_offset);
+                 } else if (requant_type == ExtraQuantType::Q8_1_C) {
+                     quantize_q8_1(scratch.data(), weights, scales, zp, elems, block_size, block_offset);
+@@ -1336,6 +1374,22 @@ OvWeight process_weight_tensor(const ggml_tensor * tensor, const void * data, vo
+         output_base_ptr = nullptr;
+     }
+ 
++    if (layout.requant_type == ExtraQuantType::F32) {
++        result.weights = output_base_ptr ? ov::Tensor(ov::element::f32, node_shape, output_base_ptr) :
++                                           ov::Tensor(ov::element::f32, node_shape);
++        const auto to_float = ggml_get_type_traits(tensor->type)->to_float;
++        const auto * src = static_cast<const uint8_t *>(data);
++        auto * dst = result.weights.data<float>();
++        const size_t row_bytes = ggml_row_size(tensor->type, tensor->ne[0]);
++        ov::parallel_for(ggml_nrows(tensor), [&](size_t row) {
++            to_float(src + row * row_bytes, dst + row * tensor->ne[0], tensor->ne[0]);
++        });
++        result.weight_node = std::make_shared<ov::op::v0::Constant>(result.weights);
++        result.weight_node->set_friendly_name(tensor->name);
++        GGML_LOG_INFO("ggml-openvino: requant experiment %s -> F32: %s\n", ggml_type_name(tensor->type), tensor->name);
++        return result;
++    }
++
+     // F16 requant path - no separate scales/zp needed in result
+     if (layout.is_requant && layout.requant_type.has_value() && layout.requant_type.value() == ExtraQuantType::F16) {
+         if (output_base_ptr) {
+@@ -1349,6 +1403,9 @@ OvWeight process_weight_tensor(const ggml_tensor * tensor, const void * data, vo
+         ov::Tensor dummy_zp;
+         result.weight_node =
+             requantize_to_buffers(tensor, data, ExtraQuantType::F16, 0, result.weights, dummy_scales, dummy_zp);
++        if (ggml_openvino_getenv_str("GGML_OPENVINO_NPU_REQUANT_EXPERIMENT")) {
++            GGML_LOG_INFO("ggml-openvino: requant experiment %s -> F16: %s\n", ggml_type_name(tensor->type), tensor->name);
++        }
+         return result;
+     }
+ 
+@@ -1406,6 +1463,12 @@ OvWeight process_weight_tensor(const ggml_tensor * tensor, const void * data, vo
+     if (layout.is_requant && layout.requant_type.has_value()) {
+         result.weight_node = requantize_to_buffers(tensor, data, layout.requant_type.value(), layout.weights_per_block,
+                                                    result.weights, result.scales, result.zp);
++        if (layout.requant_type == ExtraQuantType::Q4_0) {
++            GGML_LOG_INFO("ggml-openvino: requant experiment %s -> Q4_0: %s\n", ggml_type_name(tensor->type), tensor->name);
++        } else if (layout.requant_type == ExtraQuantType::Q8_0_32 &&
++                   ggml_openvino_getenv_str("GGML_OPENVINO_NPU_REQUANT_EXPERIMENT")) {
++            GGML_LOG_INFO("ggml-openvino: requant experiment %s -> Q8_0: %s\n", ggml_type_name(tensor->type), tensor->name);
++        }
+     } else {
+         result.weight_node =
+             extract_quantized_weights(tensor, data, result.weights, result.scales, result.zp, use_bias);
+diff --git a/ggml/src/ggml-openvino/openvino/op/get_rows.cpp b/ggml/src/ggml-openvino/openvino/op/get_rows.cpp
+index 59c0fb09431f4c1ad491a00e55377a4b0cd6c6c4..6a96e1b26cd489b1cf35ebca30601590083805d9 100644
+--- a/ggml/src/ggml-openvino/openvino/op/get_rows.cpp
++++ b/ggml/src/ggml-openvino/openvino/op/get_rows.cpp
+@@ -31,6 +31,21 @@ OutputVector translate_get_rows(const NodeContext & context) {
+         return {context.get_input(host_rows)};
+     }
+ 
++    for (const char * prefix : {"ggml_f32_pages_", "ggml_f16_pages_"}) {
++        const std::string pages = prefix + context.get_name();
++        if (!context.has_input(pages)) {
++            continue;
++        }
++        const auto table = context.get_input(pages);
++        const auto ids = context.get_input("ggml_f32_page_ids_" + context.get_name());
++        auto axis = ov::op::v0::Constant::create(ov::element::i32, ov::Shape{}, {0});
++        Output<Node> gathered = std::make_shared<ov::op::v8::Gather>(table, ids, axis);
++        if (gathered.get_element_type() != context.get_output_type()) {
++            gathered = std::make_shared<ov::op::v0::Convert>(gathered, context.get_output_type());
++        }
++        return rename_outputs_with_suffix({std::make_shared<ov::op::v0::Unsqueeze>(gathered, axis)}, context.get_name());
++    }
++
+     Output<Node> res;
+     Output<Node> data;
+     int64_t row_offset = 0;
+diff --git a/ggml/src/ggml-openvino/utils.cpp b/ggml/src/ggml-openvino/utils.cpp
+index 2592112091e76327fa76330a63364da9543cc964..9ca61b74823b69bbe1d6a78f21432b376de461ee 100644
+--- a/ggml/src/ggml-openvino/utils.cpp
++++ b/ggml/src/ggml-openvino/utils.cpp
+@@ -806,12 +806,62 @@ static ov::Tensor make_host_rows_tensor(const ggml_tensor * node, size_t first,
+     return rows;
+ }
+ 
++// Stream one four-row vocabulary page per valid token. Only the page base is chosen on the host;
++// the NPU Gather selects the desired row. Dequantization and FP16 rounding match the dense weight paths.
++static ov::Tensor make_paged_embedding_input(const ggml_tensor * node, ov::element::Type type,
++                                            size_t first, size_t count, size_t padded) {
++    constexpr size_t page = GgmlOvDecoder::paged_embedding_rows;
++    const auto * table = node->src[0];
++    const auto * ids = static_cast<const int32_t *>(node->src[1]->data);
++    const auto * src = static_cast<const char *>(table->data);
++    const auto to_float = ggml_get_type_traits(table->type)->to_float;
++    const size_t width = table->ne[0];
++    const bool is_ids = type == ov::element::i32;
++    const bool f16 = type == ov::element::f16;
++    ov::Tensor tensor(type, is_ids ? ov::Shape{1, padded} : ov::Shape{padded * page, width});
++    const size_t valid = first < static_cast<size_t>(node->src[1]->ne[0]) ?
++        std::min(count, static_cast<size_t>(node->src[1]->ne[0]) - first) : 0;
++    OPENVINO_ASSERT(valid > 0 && valid <= padded, "No valid token IDs for paged embeddings");
++    auto * dst_ids = is_ids ? tensor.data<int32_t>() : nullptr;
++    auto * dst = is_ids ? nullptr : static_cast<uint8_t *>(tensor.data());
++    const size_t row_bytes = width * type.size();
++    std::vector<float> scratch(f16 ? width : 0);
++    const auto to_f16 = ggml_get_type_traits(GGML_TYPE_F16)->from_float_ref;
++    for (size_t i = 0; i < valid; ++i) {
++        const auto id = ids[first + i];
++        OPENVINO_ASSERT(id >= 0 && id < table->ne[1], "Token ID outside paged embedding table");
++        const size_t base = static_cast<size_t>(id) / page * page;
++        if (is_ids) {
++            dst_ids[i] = static_cast<int32_t>(i * page + id % page);
++        } else {
++            for (size_t j = 0; j < page; ++j) {
++                const auto row = std::min(base + j, static_cast<size_t>(table->ne[1] - 1));
++                auto * output = dst + (i * page + j) * row_bytes;
++                auto * floats = f16 ? scratch.data() : reinterpret_cast<float *>(output);
++                to_float(src + row * table->nb[1], floats, width);
++                if (f16) {
++                    to_f16(floats, output, width);
++                }
++            }
++        }
++    }
++    if (is_ids) {
++        std::fill(dst_ids + valid, dst_ids + padded, dst_ids[valid - 1]);
++    } else if (valid < padded) {
++        std::memset(dst + valid * page * row_bytes, 0, (padded - valid) * page * row_bytes);
++    }
++    return tensor;
++}
++
+ // Input of the static decode model for token |row| of the graph: row 0 of a decode graph, or a row of a prefill graph
+ // whose outputs a KV-only prefill computes with the decode model (the decoder is then in decode mode, so that the KV
+ // cache and the masks bind at full context).
+ ov::Tensor get_ov_input_tensor_static_decode(const std::shared_ptr<GgmlOvDecoder> & ggml_decoder,
+                                              const std::string & param_name,
+                                              int64_t row = 0) {
++    if (const auto * node = ggml_decoder->get_paged_embedding(param_name)) {
++        return make_paged_embedding_input(node, ggml_decoder->get_model_extra_inputs().at(param_name).type, row, 1, 1);
++    }
+     if (const auto * node = ggml_decoder->get_host_gather_rows(param_name)) {
+         return make_host_rows_tensor(node, row, 1, 1);
+     }
+@@ -956,6 +1006,11 @@ ov::Tensor get_ov_input_tensor_static_prefill(const std::shared_ptr<GgmlOvDecode
+         }
+         return input_tensor;
+     }
++    if (const auto * node = ggml_decoder->get_paged_embedding(param_name)) {
++        const size_t first = node->src[1]->ne[0] == 1 ? 0 : chunk_index * chunk_size;
++        return make_paged_embedding_input(node, ggml_decoder->get_model_extra_inputs().at(param_name).type,
++                                          first, chunk_valid_size, chunk_size);
++    }
+     if (const auto * node = ggml_decoder->get_host_gather_rows(param_name)) {
+         return make_host_rows_tensor(node, chunk_index * chunk_size, chunk_valid_size, chunk_size);
+     }
+@@ -2353,6 +2408,9 @@ static uint64_t static_cache_base_extra(bool weightless_bank, bool kv_only_prefi
+                               "GGML_OPENVINO_NPUW_UNFOLD_IREQS", "GGML_OPENVINO_COMPILATION_NUM_THREADS"}) {
+         base_extra = ggml_openvino_model_cache_mix_string(base_extra, ggml_openvino_getenv_str(name));
+     }
++    if (const char * mode = ggml_openvino_getenv_str("GGML_OPENVINO_NPU_REQUANT_EXPERIMENT")) {
++        base_extra = ggml_openvino_model_cache_mix_string(base_extra, mode);
++    }
+     return base_extra;
+ }
+ 
+@@ -2413,7 +2471,7 @@ static std::shared_ptr<GgmlOvDecoder> static_build_decoder(const static_graph_ar
+                                                            const decoder_runtime_ctx & e,
+                                                            const ov_static_variant_key & k,
+                                                            bool with_weights) {
+-    auto weights = with_weights ? GgmlOvDecoder::create_weight_nodes(a.cgraph) : get_weight_names(a.cgraph);
++    auto weights = with_weights ? GgmlOvDecoder::create_weight_nodes(a.cgraph, false, true) : get_weight_names(a.cgraph);
+     auto m_params = a.m_params;
+     auto c_params = a.c_params;
+     c_params.attention_size = k.attention_size;
+@@ -2794,8 +2852,12 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
+ 
+     // With a model cache and decode KV windows, the first prefill call exports (or imports) the prefill model of every
+     // KV window; the first call loads every decode model, as a growing sequence switches between them.
++    // The perplexity experiment clears KV between full prefill calls and never uses the decode model.
++    // Do not keep an unused second copy of the weights resident, especially for the F32 control.
++    const bool experiment_prefill_only = is_prefill && c_params.output_len > 1 && !weightless_bank &&
++                                         ggml_openvino_getenv_str("GGML_OPENVINO_NPU_REQUANT_EXPERIMENT");
+     const bool prepare_prefill = is_prefill && weightless_bank && decode_bucket > 0 && !entry->prefill_prepared;
+-    const bool prepare_decode = !no_kv_cache && !entry->decode_prepared;
++    const bool prepare_decode = !experiment_prefill_only && !no_kv_cache && !entry->decode_prepared;
+     std::vector<ov_static_variant_key> keys;
+     if (prepare_prefill) {
+         keys = static_variant_keys(args, true);
+@@ -2805,10 +2867,11 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
+             keys.push_back(k);
+         }
+     }
+-    for (const auto & k : {needed, decode_key}) {
+-        if ((k.prefill || !no_kv_cache) && std::find(keys.begin(), keys.end(), k) == keys.end()) {
+-            keys.push_back(k);
+-        }
++    if (std::find(keys.begin(), keys.end(), needed) == keys.end()) {
++        keys.push_back(needed);
++    }
++    if (!experiment_prefill_only && !no_kv_cache && std::find(keys.begin(), keys.end(), decode_key) == keys.end()) {
++        keys.push_back(decode_key);
+     }
+     decoder_end_time = ggml_time_us();
+     if (std::any_of(keys.begin(), keys.end(), [&](const auto & k) { return entry->variants.count(k) == 0; })) {
+@@ -3092,6 +3155,11 @@ enum ggml_status ov_graph_compute_static(ggml_cgraph * cgraph, const std::shared
+             }
+         }
+         infer_end_time = ggml_time_us();
++        if (!no_kv_cache && c_params.output_len > 1 &&
++            ggml_openvino_getenv_str("GGML_OPENVINO_NPU_REQUANT_EXPERIMENT")) {
++            GGML_LOG_INFO("ggml-openvino: requant experiment evaluated %lld outputs on %s\n",
++                          static_cast<long long>(c_params.output_len), device.c_str());
++        }
+     } else {
+         for (size_t i = 0; i < ov_input_names_local.size(); i++) {
+             const auto & param_name = ov_input_names_local[i];

@@ -1,0 +1,2 @@
+# Preserve patch bytes so git apply works on Windows checkouts.
+gemma4-requant-experiment-8256cf4a8.patch -text
