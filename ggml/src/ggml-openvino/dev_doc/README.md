@@ -62,7 +62,7 @@ infer() -> recurrent cache rows on the host (CPU) -> ggml tensors
 - `is_naive()` is true for graphs without weights, for example `test-backend-ops` graphs and the `-sm tensor` reductions, and for graphs with fewer than 20 ops. On the dynamic path, a small graph with a weight matmul (a `-sm tensor` part of a layer) uses the model path. `naive_compute()` translates them op by op and compiles them on every call.
 - `graph_key` is the key of the cache of each backend context. A hit reuses the decoder and the infer request. See [In-process caches](#in-process-caches).
 - `GgmlOvDecoder` walks the graph. It finds the inputs, outputs, weights and KV cache, and the dynamic dimensions.
-- The shared compiled-model cache serves all backend contexts of the process. A hit creates a new infer request from the compiled model.
+- On the dynamic path, backend contexts in the same process can share compiled models. A hit creates a new infer request for the current context.
 - With `GGML_OPENVINO_COMPILED_MODEL_CACHE_DIR`, a matching fingerprint imports the blob instead of converting and compiling the graph. See [Compiled model cache](#compiled-model-cache).
 - `FrontEnd::convert()` runs a `TranslateSession`, which builds an `ov::Model`. `translate_graph()` calls one translator for each node, then `apply_transformations()` runs the pass pipeline of the device.
 - `core.compile_model()` compiles the model. With a cache directory, the backend exports the blob and its manifest.

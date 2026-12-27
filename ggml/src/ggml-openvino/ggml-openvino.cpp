@@ -2131,7 +2131,7 @@ static ggml_guid_t ggml_backend_openvino_guid(void) {
 }
 
 static std::shared_ptr<ov_runtime_context> get_ov_runtime_context_ptr(int device) {
-    // Share compiled models, but give every backend its own requests and KV state.
+    // Share the compilation lock and dynamic model cache, not requests, KV state or static variants.
     static auto cache = std::make_shared<ov_compiled_model_cache>();
     auto r_ctx = std::make_shared<ov_runtime_context>();
     r_ctx->device = ggml_openvino_get_available_devices()[device];

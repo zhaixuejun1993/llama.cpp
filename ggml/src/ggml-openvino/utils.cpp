@@ -4215,10 +4215,10 @@ static ggml_cgraph * get_compute_graph(ggml_cgraph * cgraph, ov_runtime_context 
     return &compute.graph;
 }
 
-// Both execution paths use two cache levels:
-// 1. Reuse this backend's decoder/request via graph_key and compatibility checks.
-// 2. On a local miss, look up compiled_graph_key in the shared compilation cache,
-//    compile if needed, then create a private request from the compiled model.
+// Both model paths reuse compatible graph_key entries within this backend.
+// On a local miss, the dynamic path can look up a shared compiled model by
+// fingerprint or exact graph key. A shared hit creates a private request.
+// The static path keeps models and requests in this backend's variant entries.
 // The shared lock covers compilation and frontend cleanup, never inference.
 enum ggml_status ov_graph_compute(ggml_cgraph * cgraph, ggml_backend_t backend) {
     ggml_backend_openvino_context * ctx = (ggml_backend_openvino_context *) backend->context;
